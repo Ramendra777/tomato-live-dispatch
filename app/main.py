@@ -6,11 +6,11 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.auth.router import router as auth_router
 from app.core.config import get_settings
 from app.core.database import engine, get_db
+from app.core.errors import register_exception_handlers
 from app.core.redis import get_redis
-
-settings = get_settings()
 
 
 @asynccontextmanager
@@ -21,6 +21,8 @@ async def lifespan(_: FastAPI):
 
 
 def create_app() -> FastAPI:
+    settings = get_settings()
+
     app = FastAPI(
         title=settings.app_name,
         version="0.1.0",
@@ -28,6 +30,9 @@ def create_app() -> FastAPI:
         redoc_url="/redoc",
         lifespan=lifespan,
     )
+
+    register_exception_handlers(app)
+    app.include_router(auth_router)
 
     @app.get("/health", tags=["system"])
     async def health(db: AsyncSession = Depends(get_db)) -> JSONResponse:
