@@ -52,20 +52,28 @@ Eval automated tests can also mint fresh actors and JWTs via `POST /api/eval/act
 | M4 Async dispatch worker & offers API | Done & verified live | Queue-driven (`dispatch:queue`), 30s timeout via `dispatch:offer_expiries`, DB unique partial index + capacity `CHECK`, `409` late accept, startup recovery |
 | M5 SSE live tracking & ETA | Done & verified live | `GET /api/orders/:id/track` streams `snapshot`, `status`, `rider_assigned`, `location`, updating Haversine ETA |
 | M6 Signed payment webhook | Done & verified live | `HMAC-SHA256("<t>.<raw body>")`, constant-time compare, ±300s replay window, amount check, `provider_event_id` uniqueness |
-| M7 AI support & delay classifier | Done & verified live | `POST /api/support/ask` with OpenAI-compatible tool calls + deterministic grounded fallback + ops `delay_reason` |
+| M7 AI support & delay classifier | Done (fallback live) | `POST /api/support/ask` with OpenAI-compatible tool calls + deterministic grounded fallback + ops `delay_reason`. **Runs in fallback mode on the live deployment unless `LLM_API_KEY` is set and tested with a real LLM.** |
 | G1 Dispatch & accept race tests | Done & passing | 5 concurrent race tests against real Postgres + Redis |
-| G2 Load simulator (`100` riders, `300` orders) | Done & verified | Local: `300/300` delivered, `0` doubles/breaches; Live Render: `3,525` reqs, `0` doubles/breaches/5xx/429s |
+| G2 Load simulator (`100` riders, `300` orders) | **Partial on free tier** | Local: `300/300` delivered, `0` doubles/breaches. Live Render free tier: `244/300` delivered (up from `110/300`), `0` doubles/breaches/5xx/429s; `56` orders still unassigned when drain ended under single-CPU free-tier load |
 | Bonus: Rate limiting | Done & passing | Redis fixed window (`10000/min` default; `429 RATE_LIMITED` + `Retry-After`) |
 
 ## Verified Simulator Numbers
 
-**Live Render Free Tier (`https://tomato-live-dispatch-knxh.onrender.com`, 100 riders, 300 orders over 2 min from India → US-West):**
-- `orders_created`: `300`, `orders_ready`: `300`
-- `orders_assigned`: `110`, `orders_delivered`: `110`
-- `double_assigned_orders`: **`0`**, `double_claimed_offers`: **`0`**, `over_capacity_riders`: **`0`** (`max_rider_concurrent_load: 1` vs capacity `2`)
-- `total_http_requests`: `3525`, `http_status_counts`: `{"200": 3124, "201": 300, "409": 101}`, `network_errors`: `{}`
-- `p50_ms`: `885.4`, `p95_ms`: `1607.0`
-- *Why 110 delivered and 101 `409`s:* with cross-continent latency and a 15-connection client cap, many rider polls queued past the 30s offer window—correctly triggering server-side expiry and `409 OFFER_EXPIRED_OR_UNAVAILABLE` on late accepts with zero double assignments or capacity breaches.
+**Live Render Free Tier (`https://tomato-live-dispatch-knxh.onrender.com`, 100 riders, 300 orders over 2 min, India → US-West):**
+
+| Metric | Before (`1cac868`) | After (`800415f`) |
+| :--- | :--- | :--- |
+| 10-order burst dispatch probe | `4580ms` (`10/10` seen) | **`2338ms`** (`10/10` seen, ~2× faster) |
+| Orders created / `READY` | `300 / 300` | `300 / 300` |
+| Orders assigned / delivered | `110 / 300` (`36.7%`) | **`244 / 300` (`81.3%`)** |
+| Max rider concurrent load (cap `2`) | `1` *(client loop serialized pickup/delivery)* | **`2`** *(exact cap, `0` breaches)* |
+| Double-assigned orders / offers | `0 / 0` | **`0 / 0`** |
+| Over-capacity riders | `0` | **`0`** |
+| Total HTTP requests / errors | `3525` (`0` network errors, `0` 5xx/429) | `3798` (`0` network errors, `0` 5xx/429) |
+| Latency (`p50` / `p95`) | `885.4ms` / `1607.0ms` | `2582.3ms` / `5499.7ms` |
+| HTTP status counts | `200: 3124, 201: 300, 409: 101` | `200: 3279, 201: 300, 409: 219` |
+
+*Root-cause analysis:* On the first run, the client semaphore (`sem=15`) + India→Oregon latency capped throughput at ~15.7 req/s while 100 riders polled every 1.5s, causing offers to expire (`409`) before acceptance, and the simulator loop delivered each order before accepting the next (masking `load=2`). After batching dispatch reads (`8 → 4` DB round-trips) and running `4` parallel consumer tasks (`800415f`), dispatch latency halved and delivered orders rose from `110` to `244`. Throughput on the free Render instance (`WEB_CONCURRENCY=1`, shared CPU) remains **partial** (`56` orders still unassigned when the 45s drain ended, with `219` valid `409` late-accepts and `0` double assignments or capacity breaches).
 
 **Local live `uvicorn` + `worker` (100 riders, 300 orders, 20s burst):**
 - `total_orders`: `300`, `assigned_orders`: `300`, `delivered_orders`: `300`, `expired_offers`: `0`
@@ -159,3 +167,4 @@ This project was built iteratively with AI pair-programming assistance (Google A
   - Default rate limit (`600/min`) causing HTTP `429` under single-IP 100-rider/300-order simulation (raised to `10000/min`).
   - `httpx` mistakenly placed in `[project.optional-dependencies].dev`, crashing the first Render Docker deploy (moved to `[project].dependencies` and verified in a prod-only venv).
   - Neon `-pooler` compatibility (`statement_cache_size=0`, `sslmode=require` mapping) and Redis-scheduled offer expiry so the idle worker doesn't wake Neon free compute.
+  - Dispatch worker bottleneck (`8 → 4` DB round-trips per offer + `4` parallel consumer tasks, `800415f`), cutting 10-order burst latency from `4580ms` to `2338ms` and lifting live Render simulator completion from `110/300` to `244/300`.
