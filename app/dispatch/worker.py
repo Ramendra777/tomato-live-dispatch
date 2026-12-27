@@ -116,37 +116,53 @@ async def run_worker() -> None:
         stats = await recover_pending_work(db, redis_client)
         logger.info("Startup recovery complete: %s", stats)
 
-    last_sweep = time.monotonic()
-    last_recovery = time.monotonic()
+    concurrency = max(1, settings.dispatch_worker_concurrency)
     recovery_interval = settings.dispatch_recovery_interval_seconds
+    logger.info("Dispatch worker running with %d consumer tasks.", concurrency)
 
-    try:
+    async def _consumer_loop(worker_idx: int) -> None:
         while not stop_event.is_set():
             try:
                 await process_one_queued_order(
                     AsyncSessionLocal, redis_client, timeout_seconds=1
                 )
-
-                now = time.monotonic()
-                if now - last_sweep >= settings.dispatch_sweep_interval_seconds:
-                    # Only scan Postgres for orphaned READY orders if explicitly enabled (> 0).
-                    include_orphans = (
-                        recovery_interval > 0 and (now - last_recovery >= recovery_interval)
-                    )
-                    await run_sweep_once(
-                        AsyncSessionLocal,
-                        redis_client,
-                        include_orphan_scan=include_orphans,
-                        use_redis_schedule=True,
-                    )
-                    last_sweep = now
-                    if include_orphans:
-                        last_recovery = now
             except Exception as exc:
-                logger.exception("Dispatch worker iteration failed: %s", exc)
+                logger.exception("Dispatch consumer %d failed: %s", worker_idx, exc)
                 await asyncio.sleep(0.5)
+
+    async def _sweep_loop() -> None:
+        last_recovery = time.monotonic()
+        while not stop_event.is_set():
+            try:
+                now = time.monotonic()
+                # Only scan Postgres for orphaned READY orders if explicitly enabled (> 0).
+                include_orphans = (
+                    recovery_interval > 0 and (now - last_recovery >= recovery_interval)
+                )
+                await run_sweep_once(
+                    AsyncSessionLocal,
+                    redis_client,
+                    include_orphan_scan=include_orphans,
+                    use_redis_schedule=True,
+                )
+                if include_orphans:
+                    last_recovery = now
+            except Exception as exc:
+                logger.exception("Dispatch expiry sweep failed: %s", exc)
+            await asyncio.sleep(settings.dispatch_sweep_interval_seconds)
+
+    tasks = [
+        asyncio.create_task(_consumer_loop(i)) for i in range(concurrency)
+    ] + [asyncio.create_task(_sweep_loop())]
+
+    try:
+        await stop_event.wait()
     finally:
         logger.info("Dispatch worker shutting down.")
+        stop_event.set()
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await redis_client.aclose()
         await engine.dispose()
 

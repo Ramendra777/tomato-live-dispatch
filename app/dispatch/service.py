@@ -108,37 +108,44 @@ async def offer_order_to_next_rider(
         else offline_after_seconds
     )
 
-    order = await db.get(Order, order_id)
+    # Round-trip 1: load order + restaurant coordinates together.
+    order_row = (
+        await db.execute(
+            select(
+                Order.status,
+                Order.rider_id,
+                Restaurant.lat,
+                Restaurant.lng,
+            )
+            .join(Restaurant, Restaurant.id == Order.restaurant_id)
+            .where(Order.id == order_id)
+        )
+    ).one_or_none()
     if (
-        order is None
-        or order.status != OrderStatus.READY.value
-        or order.rider_id is not None
+        order_row is None
+        or order_row.status != OrderStatus.READY.value
+        or order_row.rider_id is not None
     ):
         return None
 
-    active_check = await db.execute(
-        select(Offer.id).where(
-            Offer.order_id == order_id,
-            Offer.status.in_([OfferStatus.PENDING.value, OfferStatus.ACCEPTED.value]),
+    # Round-trip 2: check active offer AND gather previously tried riders in one query.
+    prev_rows = (
+        await db.execute(
+            select(Offer.rider_id, Offer.status).where(Offer.order_id == order_id)
         )
-    )
-    if active_check.scalar_one_or_none() is not None:
-        return None
+    ).all()
+    tried_rider_ids: set[uuid.UUID] = set()
+    for prev_rider_id, prev_status in prev_rows:
+        if prev_status in (OfferStatus.PENDING.value, OfferStatus.ACCEPTED.value):
+            return None
+        tried_rider_ids.add(prev_rider_id)
 
-    restaurant = await db.get(Restaurant, order.restaurant_id)
-    if restaurant is None:
-        return None
-
-    prev_result = await db.execute(
-        select(Offer.rider_id).where(Offer.order_id == order_id)
-    )
-    tried_rider_ids = {row for row in prev_result.scalars().all()}
-
+    # Round-trip 3: Redis GEOSEARCH + ZMSCORE + one Postgres capacity query.
     candidates = await find_nearest_available_riders(
         db,
         redis_client,
-        lat=restaurant.lat,
-        lng=restaurant.lng,
+        lat=order_row.lat,
+        lng=order_row.lng,
         radius_km=search_radius,
         limit=100,
         offline_after_seconds=offline_s,
@@ -178,7 +185,7 @@ async def offer_order_to_next_rider(
                         'PENDING',
                         now() + make_interval(secs => :timeout_seconds)
                     )
-                    RETURNING id, EXTRACT(EPOCH FROM expires_at) AS expires_epoch
+                    RETURNING id, expires_at, EXTRACT(EPOCH FROM expires_at) AS expires_epoch
                     """
                 ),
                 {
@@ -190,6 +197,7 @@ async def offer_order_to_next_rider(
             )
             row = insert_result.one()
             created_id = row.id
+            expires_at = row.expires_at
             expires_epoch = float(row.expires_epoch)
             await db.commit()
         except IntegrityError:
@@ -204,7 +212,14 @@ async def offer_order_to_next_rider(
             # Startup recovery re-seeds Redis expiries from Postgres if Redis blips.
             logger.warning("Failed to schedule expiry in Redis for %s: %s", created_id, exc)
 
-        return await db.get(Offer, created_id)
+        # Build the detached Offer without an extra round-trip SELECT.
+        return Offer(
+            id=created_id,
+            order_id=order_id,
+            rider_id=candidate.rider_id,
+            status=OfferStatus.PENDING.value,
+            expires_at=expires_at,
+        )
 
     return None
 

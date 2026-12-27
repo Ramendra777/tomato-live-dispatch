@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     # Dispatch worker settings
     dispatch_radius_km: float = 10.0
     dispatch_offer_timeout_seconds: int = 30
+    dispatch_worker_concurrency: int = 4
     dispatch_sweep_interval_seconds: float = 1.0
     dispatch_recovery_interval_seconds: float = 0.0
 
