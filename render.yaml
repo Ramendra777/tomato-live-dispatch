@@ -1,0 +1,33 @@
+services:
+  - type: keyvalue
+    name: tomato-redis
+    plan: free
+    ipAllowList: []
+
+  - type: web
+    name: tomato-live-api
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: tomato-redis
+          property: connectionString
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: ENABLE_EVAL_ENDPOINTS
+        value: "true"
+      - key: PAYMENT_WEBHOOK_SECRET
+        sync: false
+      - key: RATE_LIMIT_ENABLED
+        value: "true"
+      - key: RATE_LIMIT_REQUESTS_PER_MINUTE
+        value: "10000"
+      - key: HEALTH_CHECK_DB
+        value: "false"
+      - key: DISPATCH_RECOVERY_INTERVAL_SECONDS
+        value: "0"

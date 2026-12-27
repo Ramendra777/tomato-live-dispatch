@@ -10,15 +10,16 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.core import models  # noqa: F401 - register all ORM tables on Base.metadata
 from app.core.config import get_settings
-from app.core.database import Base
+from app.core.database import Base, normalize_database_url
 
 config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 # Allow tests or CLI overrides via sqlalchemy.url; otherwise read DATABASE_URL from env.
-if not config.get_main_option("sqlalchemy.url"):
-    config.set_main_option("sqlalchemy.url", get_settings().database_url)
+raw_url = config.get_main_option("sqlalchemy.url") or get_settings().database_url
+normalized_url, db_connect_args = normalize_database_url(raw_url)
+config.set_main_option("sqlalchemy.url", normalized_url)
 
 target_metadata = Base.metadata
 
@@ -46,6 +47,7 @@ async def run_async_migrations() -> None:
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        connect_args=db_connect_args,
     )
     async with connectable.connect() as connection:
         await connection.run_sync(do_run_migrations)

@@ -14,10 +14,12 @@ from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal, engine
 from app.core.redis import get_redis
 from app.dispatch.service import (
+    DISPATCH_OFFER_EXPIRIES_KEY,
     DISPATCH_QUEUE_KEY,
     enqueue_order_dispatch,
     expire_stale_offers,
     find_unassigned_ready_orders,
+    get_due_offer_ids,
     offer_order_to_next_rider,
     recover_pending_work,
 )
@@ -60,13 +62,29 @@ async def run_sweep_once(
     redis_client: redis.Redis,
     *,
     include_orphan_scan: bool = False,
+    use_redis_schedule: bool = False,
 ) -> dict[str, int]:
-    """Expire overdue offers, release slots, and re-enqueue ready orders."""
+    """Expire overdue offers, release slots, and re-enqueue ready orders.
+
+    When use_redis_schedule=True and include_orphan_scan=False, Redis is checked
+    first so an idle worker executes zero Postgres queries (lets Neon scale to zero).
+    """
+    due_offer_ids: list[str] = []
+    if use_redis_schedule:
+        due_offer_ids = await get_due_offer_ids(redis_client)
+        if not due_offer_ids and not include_orphan_scan:
+            return {"expired_orders": 0, "requeued_orders": 0}
+
+    expired_order_ids: list[uuid.UUID] = []
+    orphan_order_ids: list[uuid.UUID] = []
     async with session_factory() as db:
-        expired_order_ids = await expire_stale_offers(db)
-        orphan_order_ids: list[uuid.UUID] = []
+        if not use_redis_schedule or due_offer_ids:
+            expired_order_ids = await expire_stale_offers(db)
         if include_orphan_scan:
             orphan_order_ids = await find_unassigned_ready_orders(db)
+
+    if due_offer_ids:
+        await redis_client.zrem(DISPATCH_OFFER_EXPIRIES_KEY, *due_offer_ids)
 
     seen: set[uuid.UUID] = set()
     requeued = 0
@@ -93,13 +111,14 @@ async def run_worker() -> None:
         except NotImplementedError:
             pass
 
-    logger.info("Dispatch worker starting; recovering pending work...")
+    logger.info("Dispatch worker starting; recovering pending work from Postgres...")
     async with AsyncSessionLocal() as db:
         stats = await recover_pending_work(db, redis_client)
         logger.info("Startup recovery complete: %s", stats)
 
     last_sweep = time.monotonic()
     last_recovery = time.monotonic()
+    recovery_interval = settings.dispatch_recovery_interval_seconds
 
     try:
         while not stop_event.is_set():
@@ -110,13 +129,15 @@ async def run_worker() -> None:
 
                 now = time.monotonic()
                 if now - last_sweep >= settings.dispatch_sweep_interval_seconds:
+                    # Only scan Postgres for orphaned READY orders if explicitly enabled (> 0).
                     include_orphans = (
-                        now - last_recovery >= settings.dispatch_recovery_interval_seconds
+                        recovery_interval > 0 and (now - last_recovery >= recovery_interval)
                     )
                     await run_sweep_once(
                         AsyncSessionLocal,
                         redis_client,
                         include_orphan_scan=include_orphans,
+                        use_redis_schedule=True,
                     )
                     last_sweep = now
                     if include_orphans:

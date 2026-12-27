@@ -30,11 +30,14 @@ class Settings(BaseSettings):
     payment_webhook_max_age_seconds: int = 300
     rider_offline_after_seconds: int = 60
 
+    # Health check (keep False on Neon free tier so /health doesn't wake DB)
+    health_check_db: bool = False
+
     # Dispatch worker settings
     dispatch_radius_km: float = 10.0
     dispatch_offer_timeout_seconds: int = 30
     dispatch_sweep_interval_seconds: float = 1.0
-    dispatch_recovery_interval_seconds: float = 5.0
+    dispatch_recovery_interval_seconds: float = 0.0
 
     # AI support settings (optional; falls back to rule-based when unset)
     llm_api_key: str = ""

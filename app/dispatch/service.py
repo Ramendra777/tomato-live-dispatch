@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 
 import redis.asyncio as redis
@@ -18,6 +19,7 @@ from app.riders.service import find_nearest_available_riders
 logger = logging.getLogger(__name__)
 
 DISPATCH_QUEUE_KEY = "dispatch:queue"
+DISPATCH_OFFER_EXPIRIES_KEY = "dispatch:offer_expiries"
 
 
 async def enqueue_order_dispatch(
@@ -26,6 +28,34 @@ async def enqueue_order_dispatch(
 ) -> None:
     """Push an order ID onto the Redis dispatch queue (never blocks HTTP)."""
     await redis_client.rpush(DISPATCH_QUEUE_KEY, str(order_id))
+
+
+async def schedule_offer_expiry(
+    redis_client: redis.Redis,
+    offer_id: uuid.UUID,
+    expires_at_ts: float,
+) -> None:
+    """Track offer deadline in Redis so the idle worker never polls Postgres."""
+    await redis_client.zadd(DISPATCH_OFFER_EXPIRIES_KEY, {str(offer_id): expires_at_ts})
+
+
+async def clear_offer_expiry(
+    redis_client: redis.Redis,
+    offer_id: uuid.UUID,
+) -> None:
+    await redis_client.zrem(DISPATCH_OFFER_EXPIRIES_KEY, str(offer_id))
+
+
+async def get_due_offer_ids(
+    redis_client: redis.Redis,
+    *,
+    now: float | None = None,
+) -> list[str]:
+    current_ts = time.time() if now is None else now
+    members = await redis_client.zrangebyscore(
+        DISPATCH_OFFER_EXPIRIES_KEY, "-inf", current_ts
+    )
+    return [str(m) for m in members]
 
 
 async def list_pending_offers_for_rider(
@@ -148,7 +178,7 @@ async def offer_order_to_next_rider(
                         'PENDING',
                         now() + make_interval(secs => :timeout_seconds)
                     )
-                    RETURNING id
+                    RETURNING id, EXTRACT(EPOCH FROM expires_at) AS expires_epoch
                     """
                 ),
                 {
@@ -158,13 +188,21 @@ async def offer_order_to_next_rider(
                     "timeout_seconds": timeout_s,
                 },
             )
-            created_id = insert_result.scalar_one()
+            row = insert_result.one()
+            created_id = row.id
+            expires_epoch = float(row.expires_epoch)
             await db.commit()
         except IntegrityError:
             # Another parallel worker won this order (or order vanished).
             # Rollback also undoes the active_load + 1 reservation above.
             await db.rollback()
             return None
+
+        try:
+            await schedule_offer_expiry(redis_client, created_id, expires_epoch)
+        except Exception as exc:
+            # Startup recovery re-seeds Redis expiries from Postgres if Redis blips.
+            logger.warning("Failed to schedule expiry in Redis for %s: %s", created_id, exc)
 
         return await db.get(Offer, created_id)
 
@@ -290,12 +328,37 @@ async def find_unassigned_ready_orders(db: AsyncSession) -> list[uuid.UUID]:
     return list(result.scalars().all())
 
 
+async def sync_active_offer_expiries(
+    db: AsyncSession,
+    redis_client: redis.Redis,
+) -> int:
+    """Re-seed Redis offer expiry schedule from Postgres active PENDING offers.
+
+    Protects against data loss on free-tier ephemeral Redis restarts.
+    """
+    result = await db.execute(
+        text(
+            """
+            SELECT id, EXTRACT(EPOCH FROM expires_at) AS expires_epoch
+            FROM offers
+            WHERE status = 'PENDING' AND expires_at > now()
+            """
+        )
+    )
+    rows = result.all()
+    if rows:
+        mapping = {str(row.id): float(row.expires_epoch) for row in rows}
+        await redis_client.zadd(DISPATCH_OFFER_EXPIRIES_KEY, mapping)
+    return len(rows)
+
+
 async def recover_pending_work(
     db: AsyncSession,
     redis_client: redis.Redis,
 ) -> dict[str, int]:
-    """Expire overdue offers and re-enqueue all unassigned READY orders."""
+    """Expire overdue offers, re-seed Redis expiries, and re-enqueue READY orders."""
     expired_order_ids = await expire_stale_offers(db)
+    scheduled_offers = await sync_active_offer_expiries(db, redis_client)
     ready_order_ids = await find_unassigned_ready_orders(db)
 
     to_enqueue: list[uuid.UUID] = []
@@ -310,6 +373,7 @@ async def recover_pending_work(
 
     return {
         "expired_offers": len(expired_order_ids),
+        "scheduled_offers": scheduled_offers,
         "requeued_orders": len(to_enqueue),
     }
 

@@ -17,7 +17,11 @@ from app.dispatch.schemas import (
     RiderOfferItem,
     RiderOffersResponse,
 )
-from app.dispatch.service import accept_offer, list_pending_offers_for_rider
+from app.dispatch.service import (
+    accept_offer,
+    clear_offer_expiry,
+    list_pending_offers_for_rider,
+)
 from app.tracking.service import publish_order_event
 
 logger = logging.getLogger(__name__)
@@ -65,6 +69,10 @@ async def accept_rider_offer(
         )
 
     offer = await accept_offer(db, rider_id=rider_id, offer_id=offer_id)
+    try:
+        await clear_offer_expiry(redis_client, offer.id)
+    except Exception as exc:
+        logger.warning("Failed to clear expiry schedule for %s: %s", offer.id, exc)
     try:
         await publish_order_event(
             redis_client,

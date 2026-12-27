@@ -52,21 +52,28 @@ def create_app() -> FastAPI:
         app.include_router(eval_router)
 
     @app.get("/health", tags=["system"])
-    async def health(db: AsyncSession = Depends(get_db)) -> JSONResponse:
-        status: dict[str, Any] = {"status": "ok", "db": "ok", "redis": "ok"}
+    async def health(check_db: bool = False) -> JSONResponse:
+        status: dict[str, Any] = {"status": "ok", "redis": "ok", "db": "skipped"}
         healthy = True
 
+        redis_provider = app.dependency_overrides.get(get_redis, get_redis)
         try:
-            await db.execute(text("SELECT 1"))
-        except Exception:
-            status["db"] = "error"
-            healthy = False
-
-        try:
-            await get_redis().ping()
+            await redis_provider().ping()
         except Exception:
             status["redis"] = "error"
             healthy = False
+
+        # Avoid waking scale-to-zero Postgres (e.g. Neon free tier) on routine pings.
+        if check_db or settings.health_check_db:
+            db_provider = app.dependency_overrides.get(get_db, get_db)
+            try:
+                async for db in db_provider():
+                    await db.execute(text("SELECT 1"))
+                    break
+                status["db"] = "ok"
+            except Exception:
+                status["db"] = "error"
+                healthy = False
 
         if not healthy:
             status["status"] = "degraded"

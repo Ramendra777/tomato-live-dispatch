@@ -45,7 +45,9 @@ Key environment variables:
 - `PAYMENT_WEBHOOK_SECRET`: secret for `POST /api/payments/webhook` HMAC verification. Defaults to `whsec_aiopen_r2_test` in `docker-compose.yml` for automated eval deployments; override in `.env` for production.
 - `PAYMENT_WEBHOOK_MAX_AGE_SECONDS`: webhook replay window (default `300`).
 - `RIDER_OFFLINE_AFTER_SECONDS`: silence threshold before a rider is offline (default `60`).
+- `HEALTH_CHECK_DB`: defaults to `false` so routine `/health` pings never wake scale-to-zero Postgres (Neon free tier).
 - `DISPATCH_RADIUS_KM` / `DISPATCH_OFFER_TIMEOUT_SECONDS`: default `10.0` km / `30` s.
+- `DISPATCH_RECOVERY_INTERVAL_SECONDS`: defaults to `0` (recovery runs once at startup; idle worker drives jobs and offer timeouts strictly from Redis so Neon free compute isn't burned).
 - `RATE_LIMIT_ENABLED` / `RATE_LIMIT_REQUESTS_PER_MINUTE`: Redis fixed-window rate limiter per client IP (default `true` / `10000` req/min so multi-rider eval simulators sharing one IP are not throttled; `/health` and `/docs` exempt).
 - `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`: optional OpenAI-compatible tool-calling provider for `POST /api/support/ask`.
 
@@ -100,7 +102,7 @@ All errors—including Pydantic validation errors and `401`/`403`/`404`/`409`/`4
 
 | Endpoint | Auth | Contract / Notes |
 | :--- | :--- | :--- |
-| `GET /health` | Public | Checks Postgres (`SELECT 1`) and Redis (`PING`). Returns `503` if degraded. |
+| `GET /health` | Public | Checks Redis (`PING`); skips Postgres by default so free scale-to-zero DBs stay asleep. Pass `?check_db=true` (or set `HEALTH_CHECK_DB=true`) to also run `SELECT 1`. |
 | `GET /docs` | Public | OpenAPI Swagger UI. |
 | `POST /api/auth/register` | Public | Registers `customer`, `restaurant` (`lat`/`lng`), or `rider`. |
 | `POST /api/auth/login` | Public | Returns JWT (`sub`, `actor_id`, `role`). |
@@ -158,6 +160,13 @@ RETURNING *;
 - If the deadline passed (even if the sweeper hasn't run yet) or another sweeper already marked it `EXPIRED`, 0 rows are returned and the API returns `409 OFFER_EXPIRED_OR_UNAVAILABLE`.
 - Accept and expiry compete on the same `offers` row lock in Postgres: only one wins, so a rider slot is never double-released or stranded.
 - The worker's expiry sweep marks overdue `PENDING` offers `EXPIRED`, decrements `riders.active_load` once, and re-enqueues the `order_id` for the next nearest rider (skipping previously tried riders).
+
+### How free deployment (Render + Neon) works
+
+- `scripts/start.sh` runs `alembic upgrade head`, then starts both `python -m app.dispatch.worker` and `uvicorn app.main:app --host 0.0.0.0 --port $PORT`. If either process exits, the script stops the other and exits non-zero so Render restarts the container.
+- `normalize_database_url()` automatically rewrites `postgres://` / `postgresql://` URLs (including Neon's `?sslmode=require&channel_binding=require`) to `postgresql+asyncpg://` with `connect_args={"ssl": "require"}`.
+- `/health` pings Redis only by default (`?check_db=true` to check Postgres), and the dispatch worker tracks offer expiry deadlines in the Redis sorted set `dispatch:offer_expiries`—so an idle service executes **zero** Postgres queries.
+- At startup, `recover_pending_work()` expires overdue offers, re-seeds `dispatch:offer_expiries` from active `PENDING` offers in Postgres, and re-enqueues unassigned `READY` orders—so free Redis losing data on restart never strands an order.
 
 ### How restart recovery works
 
