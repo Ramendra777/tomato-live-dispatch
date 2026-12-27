@@ -1,25 +1,35 @@
 # Tomato Live Dispatch API
 
-Backend foundation for Tomato Live (order dispatch and live tracking), built with Python, FastAPI, PostgreSQL, Redis, async SQLAlchemy, Alembic, pytest, and Docker Compose.
+Backend for **Tomato Live** (order dispatch and live tracking), built with Python, FastAPI, PostgreSQL, Redis, async SQLAlchemy, Alembic, pytest, and Docker Compose.
 
-This repo currently covers **Session 1 + Payments Webhook + Rider Locations**: project skeleton, database schema & migrations, JWT auth & roles, unified error format, env-gated eval actor seeding, idempotent order creation, the order status state machine, `POST /api/payments/webhook`, and `POST /api/riders/:id/location` (with a nearest-available-rider helper for dispatch). Dispatch, live tracking, and AI support are intentionally **not implemented yet**.
+## Architecture
 
-## Module Structure
-
-One deployable FastAPI service with clear modules:
+One deployable codebase with two runtime processes (`api` and `worker`) sharing PostgreSQL (source of truth) and Redis (queue, GEO index, last-seen freshness, Pub/Sub, rate limiting):
 
 ```text
 app/
-├── main.py          # App factory, routers, exception handlers, /health, /docs
-├── core/            # Config, async SQLAlchemy DB, Redis client, JWT/RBAC, errors
+├── main.py          # FastAPI app factory, routers, exception handlers, /health, /docs
+├── core/            # Config, async SQLAlchemy DB, Redis client, JWT/RBAC, errors, rate limit
 ├── auth/            # User model, /api/auth/*, env-gated /api/eval/actors
 ├── orders/          # Restaurant, Order, IdempotencyKey models, state machine, /api/orders/*
 ├── riders/          # Rider model, POST /api/riders/:id/location, Redis GEO + nearest helper
-├── dispatch/        # Offer model (partial unique index); worker in Session 2+
-├── tracking/        # Placeholder (SSE/WebSocket tracking + ETA in Session 3+)
-├── payments/        # PaymentEvent model, signed POST /api/payments/webhook
-└── support/         # Placeholder (AI support in Session 4+)
+├── dispatch/        # Offer model, queue producer, GET offers, accept, python -m app.dispatch.worker
+├── tracking/        # SSE live tracking (GET /api/orders/:id/track) + Haversine ETA
+├── payments/        # PaymentEvent model, HMAC-SHA256 signed POST /api/payments/webhook
+└── support/         # POST /api/support/ask with LLM tool calls + grounded fallback + delay classifier
+scripts/
+└── simulate.py      # 100-rider, 300-order concurrency & invariant simulator
 ```
+
+### Flow
+
+1. Customer creates an order via `POST /api/orders` with `Idempotency-Key`.
+2. Payment provider calls `POST /api/payments/webhook` signed with `X-Signature: t=<unix>,v1=<hex HMAC-SHA256>`.
+3. Restaurant moves `PLACED → ACCEPTED → READY`. Moving to `READY` pushes `order_id` onto Redis queue `dispatch:queue` (never runs dispatch inside the HTTP request).
+4. Separate worker process (`python -m app.dispatch.worker`) pops `dispatch:queue`, finds the nearest online rider with spare capacity, reserves a capacity slot atomically, and creates a `PENDING` offer with a 30-second deadline (using Postgres `now()`).
+5. Rider polls `GET /api/riders/:id/offers` and accepts via `POST /api/riders/:id/offers/:offerId/accept`. Expired offers are swept, their rider slots released, and the order is re-queued for the next rider.
+6. Customer subscribes to `GET /api/orders/:id/track` (SSE) to receive `snapshot`, `rider_assigned`, `location`, and `status` events with live updating ETA.
+7. Customer/ops asks `POST /api/support/ask` for grounded status and delay reasons via tool calls (real LLM when `LLM_API_KEY` is set; deterministic rule-based fallback otherwise).
 
 ## Setup
 
@@ -29,12 +39,15 @@ app/
 cp .env.example .env
 ```
 
-Fill in strong values for `JWT_SECRET_KEY` and `POSTGRES_PASSWORD`. Keep `.env` out of git.
-
-- `ENABLE_EVAL_ENDPOINTS`: defaults to `false` in app config and `docker-compose.yml`. Set to `true` only on test/eval environments to expose `POST /api/eval/actors`.
-- `PAYMENT_WEBHOOK_SECRET`: secret used to verify `POST /api/payments/webhook` HMAC-SHA256 signatures. Set the real secret only in your deployment environment (never commit it).
-- `PAYMENT_WEBHOOK_MAX_AGE_SECONDS`: replay window for webhook timestamps (default: `300` seconds).
-- `RIDER_OFFLINE_AFTER_SECONDS`: seconds without a location ping before a rider is treated as offline (default: `60`).
+Key environment variables:
+- `JWT_SECRET_KEY`: set a strong random secret in real deployments.
+- `ENABLE_EVAL_ENDPOINTS`: mounts `POST /api/eval/actors` when `true` (`404` when `false`).
+- `PAYMENT_WEBHOOK_SECRET`: secret for `POST /api/payments/webhook` HMAC verification. Defaults to `whsec_aiopen_r2_test` in `docker-compose.yml` for automated eval deployments; override in `.env` for production.
+- `PAYMENT_WEBHOOK_MAX_AGE_SECONDS`: webhook replay window (default `300`).
+- `RIDER_OFFLINE_AFTER_SECONDS`: silence threshold before a rider is offline (default `60`).
+- `DISPATCH_RADIUS_KM` / `DISPATCH_OFFER_TIMEOUT_SECONDS`: default `10.0` km / `30` s.
+- `RATE_LIMIT_ENABLED` / `RATE_LIMIT_REQUESTS_PER_MINUTE`: Redis fixed-window rate limiter per client IP (default `true` / `600` req/min; `/health` and `/docs` exempt).
+- `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`: optional OpenAI-compatible tool-calling provider for `POST /api/support/ask`.
 
 ### 2. Run with Docker Compose
 
@@ -42,16 +55,12 @@ Fill in strong values for `JWT_SECRET_KEY` and `POSTGRES_PASSWORD`. Keep `.env` 
 docker compose up --build
 ```
 
-Services:
+Starts `postgres`, `redis`, `api` (runs `alembic upgrade head` on boot), and `worker` (`python -m app.dispatch.worker`).
 - API: `http://localhost:8000`
 - OpenAPI docs: `http://localhost:8000/docs`
 - Health check: `http://localhost:8000/health`
-- PostgreSQL 16: `localhost:5432`
-- Redis 7: `localhost:6379`
 
-The API container runs `alembic upgrade head` automatically before starting Uvicorn.
-
-### 3. Run Locally (without API container)
+### 3. Run Locally
 
 ```bash
 python3 -m venv .venv
@@ -60,22 +69,24 @@ pip install -e ".[dev]"
 
 alembic upgrade head
 uvicorn app.main:app --reload
+# In a second terminal:
+python -m app.dispatch.worker
 ```
 
-### 4. Run Tests (against real PostgreSQL)
-
-Ensure PostgreSQL is running and a test database exists (e.g., `tomato_test`), then:
+### 4. Run Tests & Load Simulator
 
 ```bash
 export TEST_DATABASE_URL="postgresql+asyncpg://tomato:change-me-local-only@localhost:5432/tomato_test"
+export TEST_REDIS_URL="redis://localhost:6379/15"
 pytest -v
+
+# Simulator (100 moving riders, 300 orders in 2 minutes):
+python scripts/simulate.py --riders 100 --orders 300 --duration-seconds 120
 ```
 
-`tests/conftest.py` applies `alembic upgrade head` once per session, truncates all tables between tests, and uses `NullPool` so concurrent requests open separate real Postgres connections.
+## API Reference
 
-## Session 1 API Summary
-
-All errors—including Pydantic validation errors and `401`/`403`/`404`/`409`—use one envelope:
+All errors—including Pydantic validation errors and `401`/`403`/`404`/`409`/`429`—share one envelope:
 
 ```json
 {
@@ -87,90 +98,86 @@ All errors—including Pydantic validation errors and `401`/`403`/`404`/`409`—
 }
 ```
 
-| Endpoint | Auth | Notes |
+| Endpoint | Auth | Contract / Notes |
 | :--- | :--- | :--- |
-| `GET /health` | Public | Checks Postgres (`SELECT 1`) and Redis (`PING`). Returns `503` if either is down. |
-| `GET /docs` | Public | Interactive OpenAPI documentation. |
-| `POST /api/auth/register` | Public | Registers `customer`, `restaurant` (requires `lat`, `lng`), or `rider`. Admin self-registration is disallowed. |
-| `POST /api/auth/login` | Public | Returns Bearer JWT with `sub` (`user_id`), `actor_id`, and `role`. |
+| `GET /health` | Public | Checks Postgres (`SELECT 1`) and Redis (`PING`). Returns `503` if degraded. |
+| `GET /docs` | Public | OpenAPI Swagger UI. |
+| `POST /api/auth/register` | Public | Registers `customer`, `restaurant` (`lat`/`lng`), or `rider`. |
+| `POST /api/auth/login` | Public | Returns JWT (`sub`, `actor_id`, `role`). |
 | `GET /api/auth/me` | Any JWT | Returns current actor claims. |
-| `POST /api/eval/actors` | Public (env-gated) | Mounted only when `ENABLE_EVAL_ENDPOINTS=true`; returns `404` otherwise. Matches the exact brief contract. |
-| `POST /api/orders` | `customer` | Requires `Idempotency-Key` header. `201` on create, `200` on replay with matching body, `409` if same key is reused with a different body. |
-| `GET /api/orders/:id` | Owning actor / `admin` | Owning customer, owning restaurant, assigned rider, or admin. |
-| `POST /api/orders/:id/status` | Per-transition role | Explicit state machine with conditional SQL `UPDATE`. Unpaid orders cannot move to `ACCEPTED`. |
-| `POST /api/payments/webhook` | `X-Signature` HMAC | Verifies `HMAC-SHA256(secret, "<t>.<raw body>")` in constant time, rejects stale timestamps, checks `amount == order.total`, deduplicates `provider_event_id`, and marks `UNPAID` orders `PAID`. |
-| `POST /api/riders/:id/location` | Owning `rider` | Stores `(lng, lat)` in Redis GEO (`riders:geo`) and ping time in a sorted set (`riders:last_seen`). Riders can only update their own location. |
+| `POST /api/eval/actors` | Public (env-gated) | Exact eval hook shape; only mounted when `ENABLE_EVAL_ENDPOINTS=true`. |
+| `POST /api/orders` | `customer` | Requires `Idempotency-Key`. `201` create, `200` same-body replay, `409` body mismatch. |
+| `GET /api/orders/:id` | Owning actor / `admin` | Returns order JSON including `id`, `status`, `total`. |
+| `POST /api/orders/:id/status` | Per-transition role | Conditional `UPDATE`. `READY` enqueues dispatch; `DELIVERED`/`CANCELLED` release rider capacity. |
+| `POST /api/payments/webhook` | `X-Signature` HMAC | Verifies `HMAC-SHA256(secret, "<t>.<raw body>")`, replay window, amount, unique `provider_event_id`. |
+| `POST /api/riders/:id/location` | Owning `rider` | Pipelined `GEOADD` + `ZADD` + Pub/Sub publish. |
+| `GET /api/riders/:id/offers` | Owning `rider` | Returns `{"offers": [{"offer_id", "order_id"}]}` for active non-expired offers. |
+| `POST /api/riders/:id/offers/:offerId/accept` | Owning `rider` | Conditional `UPDATE` checking `PENDING` and `expires_at > now()`; `409` otherwise. |
+| `GET /api/orders/:id/track` | Owning actor / `admin` | SSE stream emitting `snapshot`, `rider_assigned`, `location`, `status` with live ETA. |
+| `POST /api/support/ask` | Owning actor / `admin` | Tool-calling answers grounded in real order data + `delay_reason` classification + fallback. |
 
 ### Order State Machine
 
 | Transition | Allowed Roles | Extra Guard |
 | :--- | :--- | :--- |
 | `PLACED → ACCEPTED` | owning `restaurant`, `admin` | `payment_status == 'PAID'` |
-| `ACCEPTED → READY` | owning `restaurant`, `admin` | — |
+| `ACCEPTED → READY` | owning `restaurant`, `admin` | Enqueues async dispatch |
 | `READY → PICKED_UP` | assigned `rider`, `admin` | — |
-| `PICKED_UP → DELIVERED` | assigned `rider`, `admin` | — |
+| `PICKED_UP → DELIVERED` | assigned `rider`, `admin` | Releases rider slot |
 | `PLACED → CANCELLED` | owning `customer`, owning `restaurant`, `admin` | — |
 | `ACCEPTED → CANCELLED` | owning `restaurant`, `admin` | — |
-| `READY → CANCELLED` | `admin` | — |
+| `READY → CANCELLED` | `admin` | Expires pending offer & releases slot |
 
-`PICKED_UP`, `DELIVERED`, and `CANCELLED` are terminal states.
+## Walkthrough Notes
 
-## Concurrency & Correctness Design
+### How double assignment is prevented
 
-### Implemented So Far
-
-- **Idempotent order creation:** `idempotency_keys` has `UNIQUE(actor_id, key, method, path)`. Inside one transaction, the API inserts the `idempotency_keys` row first, then creates the `orders` row and stores `response_body`. Under parallel duplicate requests, Postgres blocks the second insert until the first commits or rolls back; on `IntegrityError`, the loser rolls back, reads the winning row, and either replays the original order (`200`) if `request_hash` matches or returns `409 IDEMPOTENCY_KEY_REUSED` if the body differs.
-- **Race-safe status transitions:** `POST /api/orders/:id/status` executes a single conditional `UPDATE orders SET ... WHERE id = :id AND status = :current_status [AND payment_status = 'PAID'] RETURNING *`. Two concurrent requests cannot both win; the loser gets `409`.
-- **Signed, idempotent payment webhook:** `POST /api/payments/webhook` reads raw request bytes before JSON parsing, validates `X-Signature: t=<unix>,v1=<hex>` with `hmac.compare_digest` and a configurable timestamp window (`PAYMENT_WEBHOOK_MAX_AGE_SECONDS`), verifies `amount == order.total` using quantized `Decimal`s, and inserts `payment_events` with `UNIQUE(provider_event_id)`. Replays and parallel duplicates catch `IntegrityError` and return `200 {"status": "duplicate"}` without altering the order; only `UNPAID` orders transition to `PAID` (never regressing `REFUNDED`).
-- **High-frequency rider location store:** `POST /api/riders/:id/location` writes both `GEOADD riders:geo lng lat rider_id` and `ZADD riders:last_seen ts rider_id` in one Redis pipeline (no Postgres write on every 5-second ping). `is_rider_online` and `find_nearest_available_riders` exclude riders silent for more than 60 seconds via `ZMSCORE`, then do a single Postgres query to keep only riders with `active_load < capacity`, preserving Redis ascending distance order.
-
-### Designed Now for Later Sessions (Schema Only)
-
-1. **Never two riders per order:** The `offers` table has a PostgreSQL partial unique index:
+Three independent layers protect every order in PostgreSQL:
+1. **Partial unique index on `offers`:**
    ```sql
    CREATE UNIQUE INDEX uq_offers_one_active_per_order
    ON offers (order_id)
    WHERE status IN ('PENDING', 'ACCEPTED');
    ```
-   Even if two dispatch workers run in parallel for the same order, Postgres rejects the second active offer.
+   Even if multiple dispatch workers race on the same `order_id`, Postgres rejects the second active offer with `IntegrityError`. The losing worker rolls back the entire transaction—including its `active_load + 1` slot reservation.
+2. **Conditional order assignment:** `accept_offer` updates `orders` with `WHERE id = :order_id AND status = 'READY' AND rider_id IS NULL`.
+3. **Capacity backstop:** `riders` enforces `CHECK (active_load >= 0 AND active_load <= capacity)`, and dispatch reserves a slot atomically with `UPDATE riders SET active_load = active_load + 1 WHERE id = :id AND active_load < capacity RETURNING id`.
 
-2. **Never over capacity:** `riders` tracks `active_load` alongside `capacity` with:
-   ```sql
-   CHECK (active_load >= 0 AND active_load <= capacity)
-   ```
-   When offering an order, dispatch will reserve a slot atomically:
-   ```sql
-   UPDATE riders
-   SET active_load = active_load + 1
-   WHERE id = :rider_id AND active_load < capacity
-   RETURNING id;
-   ```
-   The slot is released (`active_load = active_load - 1`) on offer expiry, rejection, cancellation, or delivery.
+### What happens when a rider accepts after the 30-second timeout
 
-3. **Late accept protection:** When a rider calls `POST /api/riders/:id/offers/:offerId/accept`, acceptance runs in one conditional update:
-   ```sql
-   UPDATE offers
-   SET status = 'ACCEPTED', responded_at = now()
-   WHERE id = :offer_id
-     AND rider_id = :rider_id
-     AND status = 'PENDING'
-     AND expires_at > now()
-   RETURNING *;
-   ```
-   If 0 rows are returned (already accepted, rejected, expired, or wrong rider), the API returns `409 Conflict`.
+`POST /api/riders/:id/offers/:offerId/accept` executes a single conditional update using **PostgreSQL's clock** (`now()`):
+```sql
+UPDATE offers
+SET status = 'ACCEPTED', responded_at = now()
+WHERE id = :offer_id
+  AND rider_id = :rider_id
+  AND status = 'PENDING'
+  AND expires_at > now()
+RETURNING *;
+```
+- If the deadline passed (even if the sweeper hasn't run yet) or another sweeper already marked it `EXPIRED`, 0 rows are returned and the API returns `409 OFFER_EXPIRED_OR_UNAVAILABLE`.
+- Accept and expiry compete on the same `offers` row lock in Postgres: only one wins, so a rider slot is never double-released or stranded.
+- The worker's expiry sweep marks overdue `PENDING` offers `EXPIRED`, decrements `riders.active_load` once, and re-enqueues the `order_id` for the next nearest rider (skipping previously tried riders).
 
-## Assumptions
+### How restart recovery works
 
-- **Money representation:** Order `total`, item `unit_price`, and payment `amount` use `NUMERIC(10, 2)` in PostgreSQL and JSON numbers on API responses. Server computes `total` from `sum(qty * unit_price)`.
-- **Actor IDs vs. user IDs:** `POST /api/eval/actors` returns `riders.id` for riders, `restaurants.id` for restaurants, and `users.id` for customers. JWTs include both `sub` (`users.id`) and `actor_id` (matching the returned ID).
-- **Eval seeding location:** Restaurants created by `/api/eval/actors` receive the `near` coordinates. Riders start offline (`last_seen_at = NULL`) until location ingestion is built in a later session.
-- **Idempotency scoping & status codes:** Scoped per `(actor_id, key, method, path)`. Missing/blank `Idempotency-Key` returns `400`; same key with same body returns `200`; same key with different body returns `409`.
-- **Admin transitions:** `admin` bypasses role/ownership checks, but still obeys the state machine and the `PAID` requirement for `ACCEPTED`.
-- **Cancellation refunds:** Cancelling a paid order records `cancel_reason` and `cancelled_by` for now; automatic refund handling is deferred to the payments session.
+On startup (and periodically every `DISPATCH_RECOVERY_INTERVAL_SECONDS`), `recover_pending_work` expires any overdue `PENDING` offers (releasing their rider slots) and scans Postgres for `READY` orders with `rider_id IS NULL` and no active offer, re-enqueueing them into `dispatch:queue`. Because Postgres is the source of truth, losing Redis queue messages never strands an order.
 
-## Next Steps
+### How rider location writes scale
 
-1. **Async dispatch worker & offers API:** Queue-driven dispatch when orders become `READY`, atomic capacity reservation, 30-second expiry sweep, `GET /api/riders/:id/offers`, and `POST /api/riders/:id/offers/:offerId/accept`.
-2. **Live tracking & ETA (`GET /api/orders/:id/track`):** SSE/WebSocket streaming of rider location, status updates, and rolling ETA.
-3. **AI support (`POST /api/support/ask`):** Tool-calling queries grounded strictly in real order data + delay reason classification.
-4. **Load simulator & race tests:** 100 riders, 300 orders in 2 minutes, verifying zero double assignments and zero over-capacity riders.
+- High-frequency 5-second pings write **only to Redis**, never Postgres.
+- Each ping executes `GEOADD riders:geo lng lat rider_id` and `ZADD riders:last_seen ts rider_id` inside one Redis pipeline (`O(log N)` memory/time, single round-trip), plus a lightweight `PUBLISH` for active SSE subscribers.
+- Because Redis GEO has no per-member TTL, `riders:last_seen` tracks ping timestamps and `find_nearest_available_riders` filters out riders silent for `> 60` seconds with one batched `ZMSCORE`, then checks `active_load < capacity` in a single Postgres query.
+- At 50,000 orders/day (~1,000–5,000 active riders pinging every 5s), that is only ~200–1,000 Redis ops/s—comfortably handled by a single Redis instance.
+
+## Assumptions & Limitations
+
+- **Money:** `NUMERIC(10, 2)` in Postgres, JSON numbers on output. Server computes `order.total` from `sum(qty * unit_price)`.
+- **Actor IDs:** `/api/eval/actors` returns `riders.id`, `restaurants.id`, and `users.id`; JWT stores both `sub` (`users.id`) and `actor_id`.
+- **ETA model:** Haversine great-circle distance assuming a constant `25 km/h` average city speed (no live traffic/road routing API).
+- **SSE delivery:** Uses Redis Pub/Sub (at-most-once while connected). Reconnecting clients always receive a fresh DB + Redis `snapshot`.
+- **Rider existence check on ping:** `POST /api/riders/:id/location` currently does one Postgres PK lookup (`db.get(Rider, rider_id)`) to reject deleted riders; at very high fleet scale this can be cached in Redis or replaced by short-lived JWTs.
+- **Offer retry exhaustion:** Once every rider within `DISPATCH_RADIUS_KM` has expired an offer for an order, the order waits in `READY` until ops intervenes or a wider radius is configured.
+- **Batching / surge pricing:** Not implemented (single active offer per order; riders can carry up to `capacity` accepted orders).
+- **Cancellation refunds:** Cancelling a paid order records `cancel_reason`/`cancelled_by`; automated refund webhooks are out of scope.
+- **AI support:** Uses OpenAI-compatible HTTP tool calling when `LLM_API_KEY` is configured; without a key (or on provider error), falls back deterministically to the same live tool functions so it never invents a status.

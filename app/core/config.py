@@ -36,6 +36,16 @@ class Settings(BaseSettings):
     dispatch_sweep_interval_seconds: float = 1.0
     dispatch_recovery_interval_seconds: float = 5.0
 
+    # AI support settings (optional; falls back to rule-based when unset)
+    llm_api_key: str = ""
+    llm_base_url: str = "https://api.openai.com/v1"
+    llm_model: str = "gpt-4o-mini"
+    llm_timeout_seconds: float = 10.0
+
+    # Rate limiting (Redis fixed window)
+    rate_limit_enabled: bool = True
+    rate_limit_requests_per_minute: int = 600
+
 
 @lru_cache
 def get_settings() -> Settings:
