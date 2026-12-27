@@ -1,0 +1,89 @@
+from __future__ import annotations
+
+import uuid
+
+from fastapi import APIRouter, Depends, Header, status
+from fastapi.responses import JSONResponse
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.auth.models import UserRole
+from app.core.database import get_db
+from app.core.errors import AppError
+from app.core.security import CurrentActor, get_current_actor, require_roles
+from app.orders.schemas import (
+    CreateOrderRequest,
+    OrderResponse,
+    UpdateOrderStatusRequest,
+)
+from app.orders.service import (
+    create_order_idempotent,
+    get_order_for_actor,
+    transition_order_status,
+)
+
+router = APIRouter(prefix="/api/orders", tags=["orders"])
+
+
+@router.post(
+    "",
+    response_model=OrderResponse,
+    status_code=status.HTTP_201_CREATED,
+    responses={200: {"model": OrderResponse, "description": "Idempotent replay"}},
+)
+async def create_order(
+    payload: CreateOrderRequest,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    actor: CurrentActor = Depends(require_roles(UserRole.CUSTOMER)),
+    db: AsyncSession = Depends(get_db),
+) -> JSONResponse:
+    key = (idempotency_key or "").strip()
+    if not key:
+        raise AppError(
+            status_code=400,
+            code="MISSING_IDEMPOTENCY_KEY",
+            message="Idempotency-Key header is required",
+        )
+    if len(key) > 255:
+        raise AppError(
+            status_code=400,
+            code="INVALID_IDEMPOTENCY_KEY",
+            message="Idempotency-Key must be 255 characters or fewer",
+        )
+
+    order_data, created = await create_order_idempotent(
+        db,
+        actor=actor,
+        payload=payload,
+        idempotency_key=key,
+    )
+    return JSONResponse(
+        status_code=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        content=order_data,
+    )
+
+
+@router.get("/{order_id}", response_model=OrderResponse)
+async def get_order(
+    order_id: uuid.UUID,
+    actor: CurrentActor = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> OrderResponse:
+    order = await get_order_for_actor(db, order_id=order_id, actor=actor)
+    return OrderResponse.from_orm_order(order)
+
+
+@router.post("/{order_id}/status", response_model=OrderResponse)
+async def update_order_status(
+    order_id: uuid.UUID,
+    payload: UpdateOrderStatusRequest,
+    actor: CurrentActor = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> OrderResponse:
+    order = await transition_order_status(
+        db,
+        order_id=order_id,
+        target_status=payload.status,
+        actor=actor,
+        reason=payload.reason,
+    )
+    return OrderResponse.from_orm_order(order)

@@ -6,11 +6,15 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.auth.eval_router import router as eval_router
 from app.auth.router import router as auth_router
 from app.core.config import get_settings
 from app.core.database import engine, get_db
 from app.core.errors import register_exception_handlers
 from app.core.redis import get_redis
+from app.orders.router import router as orders_router
+from app.payments.router import router as payments_router
+from app.riders.router import router as riders_router
 
 
 @asynccontextmanager
@@ -33,6 +37,11 @@ def create_app() -> FastAPI:
 
     register_exception_handlers(app)
     app.include_router(auth_router)
+    app.include_router(orders_router)
+    app.include_router(payments_router)
+    app.include_router(riders_router)
+    if settings.enable_eval_endpoints:
+        app.include_router(eval_router)
 
     @app.get("/health", tags=["system"])
     async def health(db: AsyncSession = Depends(get_db)) -> JSONResponse:

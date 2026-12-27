@@ -27,6 +27,8 @@ class Settings(BaseSettings):
 
     enable_eval_endpoints: bool = False
     payment_webhook_secret: str = ""
+    payment_webhook_max_age_seconds: int = 300
+    rider_offline_after_seconds: int = 60
 
 
 @lru_cache
