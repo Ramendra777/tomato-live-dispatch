@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import uuid
 
 import redis.asyncio as redis
@@ -14,7 +15,9 @@ from app.core.security import CurrentActor, require_roles
 from app.riders.models import Rider
 from app.riders.schemas import LocationUpdateRequest, LocationUpdateResponse
 from app.riders.service import record_rider_location
+from app.tracking.service import publish_rider_location_event
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/riders", tags=["riders"])
 
 
@@ -43,6 +46,16 @@ async def update_rider_location(
         lat=payload.lat,
         lng=payload.lng,
     )
+    try:
+        await publish_rider_location_event(
+            redis_client,
+            rider_id,
+            lat=payload.lat,
+            lng=payload.lng,
+            timestamp=last_seen_at,
+        )
+    except Exception as exc:
+        logger.warning("Failed to publish location event for %s: %s", rider_id, exc)
     return LocationUpdateResponse(
         rider_id=rider_id,
         lat=payload.lat,

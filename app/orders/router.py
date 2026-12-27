@@ -25,6 +25,7 @@ from app.orders.service import (
     get_order_for_actor,
     transition_order_status,
 )
+from app.tracking.service import publish_order_event
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/orders", tags=["orders"])
@@ -99,4 +100,12 @@ async def update_order_status(
         except Exception as exc:
             # Worker recovery sweep picks up unassigned READY orders if Redis blips.
             logger.warning("Failed to enqueue dispatch for %s: %s", order.id, exc)
+    try:
+        await publish_order_event(
+            redis_client,
+            order.id,
+            {"event": "status", "status": order.status},
+        )
+    except Exception as exc:
+        logger.warning("Failed to publish tracking event for %s: %s", order.id, exc)
     return OrderResponse.from_orm_order(order)

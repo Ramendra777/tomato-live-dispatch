@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import logging
 import uuid
 
+import redis.asyncio as redis
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.models import UserRole
 from app.core.database import get_db
 from app.core.errors import AppError
+from app.core.redis import get_redis
 from app.core.security import CurrentActor, require_roles
 from app.dispatch.schemas import (
     AcceptOfferResponse,
@@ -15,7 +18,9 @@ from app.dispatch.schemas import (
     RiderOffersResponse,
 )
 from app.dispatch.service import accept_offer, list_pending_offers_for_rider
+from app.tracking.service import publish_order_event
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/riders", tags=["dispatch"])
 
 
@@ -50,6 +55,7 @@ async def accept_rider_offer(
     offer_id: uuid.UUID,
     actor: CurrentActor = Depends(require_roles(UserRole.RIDER)),
     db: AsyncSession = Depends(get_db),
+    redis_client: redis.Redis = Depends(get_redis),
 ) -> AcceptOfferResponse:
     if actor.actor_id != rider_id:
         raise AppError(
@@ -59,6 +65,14 @@ async def accept_rider_offer(
         )
 
     offer = await accept_offer(db, rider_id=rider_id, offer_id=offer_id)
+    try:
+        await publish_order_event(
+            redis_client,
+            offer.order_id,
+            {"event": "rider_assigned", "rider_id": str(offer.rider_id)},
+        )
+    except Exception as exc:
+        logger.warning("Failed to publish assignment event for %s: %s", offer.order_id, exc)
     return AcceptOfferResponse(
         offer_id=offer.id,
         order_id=offer.order_id,
