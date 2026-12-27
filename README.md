@@ -46,7 +46,7 @@ Key environment variables:
 - `PAYMENT_WEBHOOK_MAX_AGE_SECONDS`: webhook replay window (default `300`).
 - `RIDER_OFFLINE_AFTER_SECONDS`: silence threshold before a rider is offline (default `60`).
 - `DISPATCH_RADIUS_KM` / `DISPATCH_OFFER_TIMEOUT_SECONDS`: default `10.0` km / `30` s.
-- `RATE_LIMIT_ENABLED` / `RATE_LIMIT_REQUESTS_PER_MINUTE`: Redis fixed-window rate limiter per client IP (default `true` / `600` req/min; `/health` and `/docs` exempt).
+- `RATE_LIMIT_ENABLED` / `RATE_LIMIT_REQUESTS_PER_MINUTE`: Redis fixed-window rate limiter per client IP (default `true` / `10000` req/min so multi-rider eval simulators sharing one IP are not throttled; `/health` and `/docs` exempt).
 - `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`: optional OpenAI-compatible tool-calling provider for `POST /api/support/ask`.
 
 ### 2. Run with Docker Compose

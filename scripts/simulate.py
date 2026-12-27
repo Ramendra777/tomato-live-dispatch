@@ -120,7 +120,10 @@ async def run_simulation(args: argparse.Namespace) -> int:
     client_cm: httpx.AsyncClient
 
     if args.base_url:
-        client_cm = httpx.AsyncClient(base_url=args.base_url, timeout=30.0)
+        limits = httpx.Limits(max_connections=100, max_keepalive_connections=50)
+        client_cm = httpx.AsyncClient(
+            base_url=args.base_url, timeout=30.0, limits=limits
+        )
     else:
         os.environ["ENABLE_EVAL_ENDPOINTS"] = "true"
         os.environ["PAYMENT_WEBHOOK_SECRET"] = webhook_secret
@@ -175,13 +178,16 @@ async def run_simulation(args: argparse.Namespace) -> int:
             customers = actors["customers"]
 
             # Seed initial rider positions around the city center.
+            sem = asyncio.Semaphore(40)
+
             async def _ping_rider(r: dict, lat: float, lng: float) -> None:
-                resp = await client.post(
-                    f"/api/riders/{r['id']}/location",
-                    headers={"Authorization": f"Bearer {r['token']}"},
-                    json={"lat": lat, "lng": lng},
-                )
-                resp.raise_for_status()
+                async with sem:
+                    resp = await client.post(
+                        f"/api/riders/{r['id']}/location",
+                        headers={"Authorization": f"Bearer {r['token']}"},
+                        json={"lat": lat, "lng": lng},
+                    )
+                    resp.raise_for_status()
 
             await asyncio.gather(
                 *[
@@ -326,7 +332,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--rider-capacity", type=int, default=2)
     parser.add_argument("--duration-seconds", type=float, default=120.0)
     parser.add_argument("--drain-seconds", type=float, default=15.0)
-    parser.add_argument("--rider-poll-seconds", type=float, default=0.5)
+    parser.add_argument("--rider-poll-seconds", type=float, default=1.0)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--base-url", type=str, default=None)
     parser.add_argument("--database-url", type=str, default=None)

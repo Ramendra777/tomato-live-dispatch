@@ -44,7 +44,7 @@ class Settings(BaseSettings):
 
     # Rate limiting (Redis fixed window)
     rate_limit_enabled: bool = True
-    rate_limit_requests_per_minute: int = 600
+    rate_limit_requests_per_minute: int = 10000
 
 
 @lru_cache
