@@ -29,6 +29,14 @@ def test_normalize_database_url_for_neon_and_postgres() -> None:
     assert url == "postgresql+asyncpg://user:pass@ep-cool-host.us-east-2.aws.neon.tech/neondb"
     assert connect_args == {"ssl": "require"}
 
+    neon_pooler_url = (
+        "postgresql://user:pass@ep-cool-host-pooler.c-5.us-west-2.aws.neon.tech/neondb"
+        "?sslmode=require&channel_binding=require"
+    )
+    url_p, connect_args_p = normalize_database_url(neon_pooler_url)
+    assert url_p == "postgresql+asyncpg://user:pass@ep-cool-host-pooler.c-5.us-west-2.aws.neon.tech/neondb"
+    assert connect_args_p == {"ssl": "require", "statement_cache_size": 0}
+
     legacy_url = "postgres://user:pass@host:5432/db?sslmode=verify-full"
     url2, connect_args2 = normalize_database_url(legacy_url)
     assert url2 == "postgresql+asyncpg://user:pass@host:5432/db"

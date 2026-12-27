@@ -1,22 +1,15 @@
 services:
-  - type: keyvalue
-    name: tomato-redis
-    plan: free
-    ipAllowList: []
-
   - type: web
     name: tomato-live-api
     runtime: docker
+    region: oregon
     plan: free
     healthCheckPath: /health
     envVars:
       - key: DATABASE_URL
         sync: false
       - key: REDIS_URL
-        fromService:
-          type: keyvalue
-          name: tomato-redis
-          property: connectionString
+        sync: false
       - key: JWT_SECRET_KEY
         generateValue: true
       - key: ENABLE_EVAL_ENDPOINTS

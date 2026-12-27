@@ -46,6 +46,11 @@ def normalize_database_url(raw_url: str) -> tuple[str, dict[str, Any]]:
         else:
             filtered_params.append((key, value))
 
+    # Neon's -pooler endpoint uses PgBouncer transaction pooling, which
+    # doesn't support asyncpg prepared-statement caching cleanly.
+    if "-pooler." in parts.netloc.lower():
+        connect_args["statement_cache_size"] = 0
+
     normalized_url = urlunsplit(
         (scheme, parts.netloc, parts.path, urlencode(filtered_params), parts.fragment)
     )
