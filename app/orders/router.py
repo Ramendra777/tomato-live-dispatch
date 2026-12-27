@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import logging
 import uuid
 
+import redis.asyncio as redis
 from fastapi import APIRouter, Depends, Header, status
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,7 +11,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth.models import UserRole
 from app.core.database import get_db
 from app.core.errors import AppError
+from app.core.redis import get_redis
 from app.core.security import CurrentActor, get_current_actor, require_roles
+from app.dispatch.service import enqueue_order_dispatch
+from app.orders.models import OrderStatus
 from app.orders.schemas import (
     CreateOrderRequest,
     OrderResponse,
@@ -21,6 +26,7 @@ from app.orders.service import (
     transition_order_status,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/orders", tags=["orders"])
 
 
@@ -78,6 +84,7 @@ async def update_order_status(
     payload: UpdateOrderStatusRequest,
     actor: CurrentActor = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db),
+    redis_client: redis.Redis = Depends(get_redis),
 ) -> OrderResponse:
     order = await transition_order_status(
         db,
@@ -86,4 +93,10 @@ async def update_order_status(
         actor=actor,
         reason=payload.reason,
     )
+    if order.status == OrderStatus.READY.value:
+        try:
+            await enqueue_order_dispatch(redis_client, order.id)
+        except Exception as exc:
+            # Worker recovery sweep picks up unassigned READY orders if Redis blips.
+            logger.warning("Failed to enqueue dispatch for %s: %s", order.id, exc)
     return OrderResponse.from_orm_order(order)

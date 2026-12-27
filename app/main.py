@@ -12,6 +12,7 @@ from app.core.config import get_settings
 from app.core.database import engine, get_db
 from app.core.errors import register_exception_handlers
 from app.core.redis import get_redis
+from app.dispatch.router import router as dispatch_router
 from app.orders.router import router as orders_router
 from app.payments.router import router as payments_router
 from app.riders.router import router as riders_router
@@ -40,6 +41,7 @@ def create_app() -> FastAPI:
     app.include_router(orders_router)
     app.include_router(payments_router)
     app.include_router(riders_router)
+    app.include_router(dispatch_router)
     if settings.enable_eval_endpoints:
         app.include_router(eval_router)
 

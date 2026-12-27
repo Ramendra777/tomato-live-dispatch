@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth.models import UserRole
 from app.core.errors import AppError
 from app.core.security import CurrentActor
+from app.dispatch.service import release_rider_slots_for_order
 from app.orders.models import IdempotencyKey, Order, OrderStatus, PaymentStatus, Restaurant
 from app.orders.schemas import CreateOrderRequest, OrderResponse
 from app.orders.state_machine import get_transition_rule
@@ -247,6 +248,21 @@ async def transition_order_status(
             status_code=409,
             code="STATUS_CONFLICT",
             message="Order status changed concurrently; please refresh and retry",
+        )
+
+    if target_status == OrderStatus.DELIVERED:
+        await release_rider_slots_for_order(
+            db,
+            order_id=updated_order.id,
+            assigned_rider_id=updated_order.rider_id,
+            expire_pending_offers=False,
+        )
+    elif target_status == OrderStatus.CANCELLED:
+        await release_rider_slots_for_order(
+            db,
+            order_id=updated_order.id,
+            assigned_rider_id=updated_order.rider_id,
+            expire_pending_offers=True,
         )
 
     await db.commit()
